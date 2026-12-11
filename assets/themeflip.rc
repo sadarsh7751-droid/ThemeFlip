@@ -1,0 +1,24 @@
+#include <winuser.h>
+1 ICON "themeflip.ico"
+1 RT_MANIFEST "themeflip.manifest"
+
+1 VERSIONINFO
+ FILEVERSION THEMEFLIP_VERSION_NUM
+ PRODUCTVERSION THEMEFLIP_VERSION_NUM
+ FILEOS 0x40004L
+ FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileVersion", THEMEFLIP_VERSION
+            VALUE "ProductName", "ThemeFlip"
+            VALUE "ProductVersion", THEMEFLIP_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

@@ -1,0 +1,47 @@
+# Local build outputs and packages
+/build/
+/build-*/
+/out/
+/dist/
+/release/
+/releases/
+/CMakeFiles/
+CMakeCache.txt
+CMakeUserPresets.json
+compile_commands.json
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+*.ilk
+*.msix
+*.msixbundle
+*.zip
+
+# Developer state, test output and temporary files
+.vs/
+.vscode/
+.idea/
+Testing/
+__pycache__/
+.venv/
+*.user
+*.suo
+*.log
+*.tmp
+*.bak
+*.swp
+Thumbs.db
+.DS_Store
+
+# Private release inputs
+/backups/
+/work/
+/private/
+.env
+.env.*
+*.pfx
+*.p12
+*.pem
+*.key
