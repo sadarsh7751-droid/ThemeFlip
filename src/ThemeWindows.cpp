@@ -1,17 +1,62 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <ktmw32.h>
+#include <sddl.h>
+#include <memory>
+#include <type_traits>
 #include "ThemeWindows.h"
 
 namespace themeflip {
+#ifdef THEMEFLIP_REGISTRY_TEST
+const wchar_t* RegistryTestPath();
+bool RegistryTestRejectSecondWrite();
+#endif
 namespace {
-constexpr wchar_t kPath[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+const wchar_t* SettingsPath() {
+#ifdef THEMEFLIP_REGISTRY_TEST
+    return RegistryTestPath();
+#else
+    return L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+#endif
+}
 constexpr wchar_t kApps[] = L"AppsUseLightTheme";
 constexpr wchar_t kSystem[] = L"SystemUsesLightTheme";
 
-struct ValueBackup {
-    bool existed = false;
-    DWORD value = 0;
+using Handle = std::unique_ptr<void, decltype(&CloseHandle)>;
+using RegistryKey = std::unique_ptr<std::remove_pointer_t<HKEY>, decltype(&RegCloseKey)>;
+
+// Serialize the entire read/decide/write sequence for this user, including
+// across Windows sessions. Release ownership on every exit path.
+struct UpdateLock {
+    Handle mutex{nullptr, CloseHandle};
+    bool owned = false;
+    ~UpdateLock() {
+        if (owned) ReleaseMutex(mutex.get());
+    }
+
+    LSTATUS Acquire() {
+        alignas(TOKEN_USER) BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+        DWORD bytes = 0;
+        if (!GetTokenInformation(GetCurrentProcessToken(), TokenUser, buffer, sizeof(buffer), &bytes))
+            return GetLastError();
+        const auto* user = reinterpret_cast<const TOKEN_USER*>(buffer);
+        wchar_t* sid = nullptr;
+        if (!ConvertSidToStringSidW(user->User.Sid, &sid))
+            return GetLastError();
+        const std::unique_ptr<wchar_t, decltype(&LocalFree)> sidText(sid, LocalFree);
+#ifdef THEMEFLIP_REGISTRY_TEST
+        const std::wstring name = std::wstring(L"Global\\ThemeFlip.RegistryTest.") + sidText.get();
+#else
+        const std::wstring name = std::wstring(L"Global\\ThemeFlip.AppearanceUpdate.") + sidText.get();
+#endif
+        mutex.reset(CreateMutexW(nullptr, FALSE, name.c_str()));
+        if (!mutex) return GetLastError();
+        const DWORD result = WaitForSingleObject(mutex.get(), 2000);
+        owned = result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
+        if (owned) return ERROR_SUCCESS;
+        return result == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError();
+    }
 };
 
 std::wstring Explain(LSTATUS code, const wchar_t* action) {
@@ -31,16 +76,14 @@ std::wstring Explain(LSTATUS code, const wchar_t* action) {
     return result;
 }
 
-bool ReadOne(const wchar_t* name, bool defaultLight, bool& light,
-             ValueBackup* backup, std::wstring& error) {
+bool ReadOne(HKEY key, const wchar_t* subkey, const wchar_t* name, bool defaultLight,
+             bool& light, std::wstring& error) {
     DWORD value = 0;
     DWORD bytes = sizeof(value);
-    DWORD type = 0;
-    LSTATUS status = RegGetValueW(HKEY_CURRENT_USER, kPath, name,
-                                 RRF_RT_REG_DWORD, &type, &value, &bytes);
+    LSTATUS status = RegGetValueW(key, subkey, name,
+                                 RRF_RT_REG_DWORD, nullptr, &value, &bytes);
     if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) {
         light = defaultLight;
-        if (backup) *backup = {false, 0};
         return true;
     }
     if (status != ERROR_SUCCESS) {
@@ -52,7 +95,6 @@ bool ReadOne(const wchar_t* name, bool defaultLight, bool& light,
         return false;
     }
     light = (value == 1);
-    if (backup) *backup = {true, value};
     return true;
 }
 
@@ -61,9 +103,64 @@ LSTATUS WriteOne(HKEY key, const wchar_t* name, DWORD value) {
                           reinterpret_cast<const BYTE*>(&value), sizeof(value));
 }
 
-void RestoreOne(HKEY key, const wchar_t* name, const ValueBackup& backup) {
-    if (backup.existed) (void)WriteOne(key, name, backup.value);
-    else (void)RegDeleteValueW(key, name);
+bool ReadPair(HKEY key, const wchar_t* subkey, Snapshot& out, std::wstring& error) {
+    Snapshot snapshot;
+    if (!ReadOne(key, subkey, kApps, true, snapshot.appsLight, error) ||
+        !ReadOne(key, subkey, kSystem, false, snapshot.systemLight, error))
+        return false;
+    out = snapshot;
+    return true;
+}
+
+bool ApplyTheme(bool toggle, Mode& mode, std::wstring& error) {
+    UpdateLock lock;
+    const LSTATUS locked = lock.Acquire();
+    if (locked != ERROR_SUCCESS) {
+        error = Explain(locked, L"Unable to acquire the Windows theme update lock");
+        return false;
+    }
+
+    const HANDLE raw = CreateTransaction(nullptr, nullptr, 0, 0, 0, 0, nullptr);
+    if (raw == INVALID_HANDLE_VALUE) {
+        error = Explain(GetLastError(), L"Unable to start a Windows theme transaction");
+        return false;
+    }
+    // Windows discards uncommitted writes when the transaction handle closes.
+    const Handle transaction(raw, CloseHandle);
+    HKEY opened = nullptr;
+    LSTATUS status = RegCreateKeyTransactedW(
+        HKEY_CURRENT_USER, SettingsPath(), 0, nullptr, REG_OPTION_NON_VOLATILE,
+        KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr, &opened, nullptr, transaction.get(), nullptr);
+    if (status != ERROR_SUCCESS) {
+        error = Explain(status, L"Unable to open Windows personalization settings");
+        return false;
+    }
+    const RegistryKey key(opened, RegCloseKey);
+    Snapshot current;
+    if (!ReadPair(key.get(), nullptr, current, error))
+        return false;
+
+    const Mode chosen = toggle ? NextMode(current) : mode;
+    const DWORD light = chosen == Mode::Light ? 1u : 0u;
+    status = WriteOne(key.get(), kApps, light);
+    if (status == ERROR_SUCCESS) {
+#ifdef THEMEFLIP_REGISTRY_TEST
+        if (RegistryTestRejectSecondWrite())
+            status = ERROR_ACCESS_DENIED;
+        else
+#endif
+            status = WriteOne(key.get(), kSystem, light);
+    }
+    if (status != ERROR_SUCCESS) {
+        error = Explain(status, L"Unable to update Windows color preferences");
+        return false;
+    }
+    if (!CommitTransaction(transaction.get())) {
+        error = Explain(GetLastError(), L"Unable to commit Windows color preferences");
+        return false;
+    }
+    mode = chosen;
+    return true;
 }
 
 } // namespace
@@ -78,8 +175,13 @@ void BroadcastColorChange() {
 
 bool ReadTheme(Snapshot& out, std::wstring& error) {
     error.clear();
-    return ReadOne(kApps, true, out.appsLight, nullptr, error) &&
-           ReadOne(kSystem, false, out.systemLight, nullptr, error);
+    UpdateLock lock;
+    const LSTATUS locked = lock.Acquire();
+    if (locked != ERROR_SUCCESS) {
+        error = Explain(locked, L"Unable to read Windows theme preferences");
+        return false;
+    }
+    return ReadPair(HKEY_CURRENT_USER, SettingsPath(), out, error);
 }
 
 bool SetTheme(Mode mode, std::wstring& error, ThemeNotification notify) {
@@ -88,48 +190,16 @@ bool SetTheme(Mode mode, std::wstring& error, ThemeNotification notify) {
         error = L"Choose Light or Dark, not Mixed.";
         return false;
     }
-
-    // Preserve the originals for rollback on a partial write failure.
-    bool oldApps = true;
-    bool oldSystem = false;
-    ValueBackup appsBackup, systemBackup;
-    if (!ReadOne(kApps, true, oldApps, &appsBackup, error) ||
-        !ReadOne(kSystem, false, oldSystem, &systemBackup, error)) return false;
-
-    HKEY key = nullptr;
-    DWORD disposition = 0;
-    LSTATUS status = RegCreateKeyExW(HKEY_CURRENT_USER, kPath, 0, nullptr,
-                                    REG_OPTION_NON_VOLATILE, KEY_SET_VALUE,
-                                    nullptr, &key, &disposition);
-    if (status != ERROR_SUCCESS) {
-        error = Explain(status, L"Unable to open Windows personalization settings");
-        return false;
-    }
-
-    const DWORD light = mode == Mode::Light ? 1u : 0u;
-    status = WriteOne(key, kApps, light);
-    if (status == ERROR_SUCCESS) {
-        status = WriteOne(key, kSystem, light);
-        if (status != ERROR_SUCCESS) {
-            RestoreOne(key, kApps, appsBackup);
-            RestoreOne(key, kSystem, systemBackup);
-        }
-    }
-    RegCloseKey(key);
-
-    if (status != ERROR_SUCCESS) {
-        error = Explain(status, L"Unable to update Windows color preferences");
-        return false;
-    }
+    if (!ApplyTheme(false, mode, error)) return false;
     notify();
     return true;
 }
 
 bool ToggleTheme(Mode& resultingMode, std::wstring& error, ThemeNotification notify) {
-    Snapshot current;
-    if (!ReadTheme(current, error)) return false;
-    resultingMode = NextMode(current);
-    return SetTheme(resultingMode, error, notify);
+    error.clear();
+    if (!ApplyTheme(true, resultingMode, error)) return false;
+    notify();
+    return true;
 }
 
 } // namespace themeflip

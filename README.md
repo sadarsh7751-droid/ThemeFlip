@@ -60,7 +60,7 @@ cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure --no-tests=error
 ```
 
-The two executables are in `build/Release`. For Debug, use `Debug` in both commands. The tests cover theme selection and animation interpolation. To build the installer, copy the two Release executables into `dist` and compile `installer/ThemeFlip.iss` with Inno Setup. The tested installer was compiled with **Inno Setup 6.5.4**. Windows and the statically linked MSVC runtime supply the application dependencies. See [third-party notices](docs/THIRD_PARTY.md).
+The two executables are in `build/Release`. For Debug, use `Debug` in both commands. The tests cover theme selection, animation interpolation, and concurrent and failed theme updates using a disposable registry key. To build the installer, copy the two Release executables into `dist` and compile `installer/ThemeFlip.iss` with Inno Setup. The tested installer was compiled with **Inno Setup 6.5.4**. Windows and the statically linked MSVC runtime supply the application dependencies. See [third-party notices](docs/THIRD_PARTY.md).
 
 ## Privacy and security
 
@@ -70,7 +70,7 @@ A theme action reads or writes `AppsUseLightTheme` and `SystemUsesLightTheme` un
 
 - Some apps may need reopening to pick up the new appearance. Windows policy or permissions can also prevent a change.
 - When starting from a mixed mode, a toggle normalizes the two preferences. It does not save a mixed preference to restore later.
-- The two registry changes are separate writes. Let one quick-toggle launch finish before starting another. If Windows blocks a switch, check **Settings → Personalization → Colors** for the actual result.
+- ThemeFlip saves both registry values in one transaction and serializes its own simultaneous switches. If Windows blocks a switch, ThemeFlip reports the failure. Other apps can still change the Windows preferences independently.
 - Clean-machine testing and Windows 10 compatibility are still unverified.
 
 ## Report a bug
